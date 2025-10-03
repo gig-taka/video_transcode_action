@@ -1,0 +1,70 @@
+name: Transcode videos on commit
+
+on:
+  push:
+    paths:
+      - "videos/**/*.{mp4,mov,mkv,avi}"
+  workflow_dispatch: {}
+
+jobs:
+  transcode:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect changed video files
+        id: files
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEFORE="${{ github.event.before }}"
+          if [[ -z "${BEFORE}" || "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+            git ls-files | grep -E '^videos/.*\.(mp4|mov|mkv|avi)$' > changed_files.txt || true
+          else
+            git diff --name-only "${BEFORE}" "${{ github.sha }}" \
+              | grep -E '^videos/.*\.(mp4|mov|mkv|avi)$' > changed_files.txt || true
+          fi
+
+          if [[ -s changed_files.txt ]]; then
+            echo "has_files=true" >> $GITHUB_OUTPUT
+            echo "Changed files:" && cat changed_files.txt
+          else
+            echo "has_files=false" >> $GITHUB_OUTPUT
+            echo "No target video files."
+          fi
+
+      - name: Transcode HQ & Low (no audio)
+        if: steps.files.outputs.has_files == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p outputs
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            base="$(basename "$f")"
+            name="${base%.*}"
+
+            echo "HQ: $f -> outputs/${name}_hq.mp4"
+            docker run --rm -v "$PWD":/work -w /work \
+              jrottenberg/ffmpeg:6.0-ubuntu \
+              -y -i "$f" -c:v libx264 -crf 29 -an "outputs/${name}_hq.mp4"
+
+            echo "LOW: $f -> outputs/${name}_low.mp4"
+            docker run --rm -v "$PWD":/work -w /work \
+              jrottenberg/ffmpeg:6.0-ubuntu \
+              -y -i "$f" -c:v libx264 -crf 35 -an "outputs/${name}_low.mp4"
+          done < changed_files.txt
+
+      - name: Upload artifacts
+        if: steps.files.outputs.has_files == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: transcoded-videos-${{ github.run_number }}
+          path: outputs/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: No target files (skip)
+        if: steps.files.outputs.has_files != 'true'
+        run: echo "変換対象の動画はありませんでした。"
